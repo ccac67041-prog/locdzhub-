@@ -1,0 +1,1467 @@
+--!strict
+-- LOC DZ HUB | V3.0 ULTRA PREMIUM (Mobile-First Horizontal Hub)
+-- LocalScript hoàn chỉnh: Camera-Oriented Fly + Teleport + Multi-Save Positions + Smart Touch System
+-- Đặt vào StarterPlayer > StarterPlayerScripts
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+
+local player = Players.LocalPlayer
+
+-- Cấu hình hệ thống
+local DEFAULT_FLY_SPEED = 120
+local MIN_FLY_SPEED = 1
+local MAX_FLY_SPEED = 1000
+local VERTICAL_SPEED_FACTOR = 0.85
+local GUI_NAME = "LocDZ_VIP_HUB_V3"
+local MAX_SAVED_POSITIONS = 100
+local DRAG_THRESHOLD_PX = 12
+local DOUBLE_CLICK_GUARD_SEC = 0.14
+
+type SavedEntry = {
+	id: number,
+	name: string,
+	position: Vector3,
+}
+
+type DragSession = {
+	active: boolean,
+	lockedInput: InputObject?,
+	startScreenPos: Vector2,
+	startFramePos: UDim2,
+	exceededThreshold: boolean,
+}
+
+-- State machine trung tâm
+local state = {
+	flying = false,
+	menuOpen = true,
+	activeTab = "HOME",
+	flySpeed = DEFAULT_FLY_SPEED,
+	savedEntries = {} :: { SavedEntry },
+	nextEntryId = 1,
+
+	character = nil :: Model?,
+	humanoid = nil :: Humanoid?,
+	rootPart = nil :: BasePart?,
+
+	bodyVelocity = nil :: BodyVelocity?,
+	bodyGyro = nil :: BodyGyro?,
+
+	renderConn = nil :: RBXScriptConnection?,
+	charAddedConn = nil :: RBXScriptConnection?,
+	diedConn = nil :: RBXScriptConnection?,
+	cameraConn = nil :: RBXScriptConnection?,
+	viewportConn = nil :: RBXScriptConnection?,
+	globalInputBeganConn = nil :: RBXScriptConnection?,
+	globalInputChangedConn = nil :: RBXScriptConnection?,
+	globalInputEndedConn = nil :: RBXScriptConnection?,
+
+	-- Active touch tracking (phân biệt từng ngón tay)
+	activeTouches = {} :: { [InputObject]: boolean },
+	sliderTouch = nil :: InputObject?,
+
+	-- Tách biệt hoàn toàn Drag Session cho nút L và Menu
+	logoDrag = {
+		active = false,
+		lockedInput = nil,
+		startScreenPos = Vector2.zero,
+		startFramePos = UDim2.new(),
+		exceededThreshold = false,
+	} :: DragSession,
+
+	menuDrag = {
+		active = false,
+		lockedInput = nil,
+		startScreenPos = Vector2.zero,
+		startFramePos = UDim2.new(),
+		exceededThreshold = false,
+	} :: DragSession,
+
+	keys = {
+		W = false,
+		A = false,
+		S = false,
+		D = false,
+		Space = false,
+		Shift = false,
+	},
+}
+
+-- Cleanup vật lý Fly
+local function cleanupFlyPhysics()
+	if state.renderConn then
+		state.renderConn:Disconnect()
+		state.renderConn = nil
+	end
+	if state.bodyVelocity then
+		state.bodyVelocity:Destroy()
+		state.bodyVelocity = nil
+	end
+	if state.bodyGyro then
+		state.bodyGyro:Destroy()
+		state.bodyGyro = nil
+	end
+	state.keys.W = false
+	state.keys.A = false
+	state.keys.S = false
+	state.keys.D = false
+	state.keys.Space = false
+	state.keys.Shift = false
+end
+
+local function restoreHumanoidState()
+	local hum = state.humanoid
+	if hum and hum.Parent then
+		hum.PlatformStand = false
+		hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+	end
+end
+
+-- Teleport ổn định
+local function teleportToPosition(targetPos: Vector3)
+	local char = state.character
+	local root = state.rootPart
+	local hum = state.humanoid
+	if not char or not root or not hum or hum.Health <= 0 then
+		return
+	end
+
+	local cam = workspace.CurrentCamera
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+
+	local elevated = targetPos + Vector3.new(0, 2.5, 0)
+	local targetCFrame: CFrame
+	if cam then
+		local look = cam.CFrame.LookVector
+		local flatLook = Vector3.new(look.X, 0, look.Z)
+		if flatLook.Magnitude > 1e-4 then
+			targetCFrame = CFrame.lookAt(elevated, elevated + flatLook.Unit)
+		else
+			targetCFrame = CFrame.new(elevated)
+		end
+	else
+		targetCFrame = CFrame.new(elevated)
+	end
+
+	char:PivotTo(targetCFrame)
+
+	if not state.flying then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+	end
+end
+
+-- Tính vector bay theo Camera LookVector
+local function computeFlyVelocity(): Vector3
+	local hum = state.humanoid
+	local cam = workspace.CurrentCamera
+	if not hum or not cam then
+		return Vector3.zero
+	end
+
+	local camCF = cam.CFrame
+	local look = camCF.LookVector
+	local right = camCF.RightVector
+
+	local forwardInput = 0
+	local rightInput = 0
+	local verticalInput = 0
+
+	if state.keys.W then
+		forwardInput += 1
+	end
+	if state.keys.S then
+		forwardInput -= 1
+	end
+	if state.keys.D then
+		rightInput += 1
+	end
+	if state.keys.A then
+		rightInput -= 1
+	end
+	if state.keys.Space then
+		verticalInput += 1
+	end
+	if state.keys.Shift then
+		verticalInput -= 1
+	end
+
+	local moveDir = hum.MoveDirection
+	if forwardInput == 0 and rightInput == 0 and moveDir.Magnitude > 0.05 then
+		local flatLook = Vector3.new(look.X, 0, look.Z)
+		local flatRight = Vector3.new(right.X, 0, right.Z)
+		if flatLook.Magnitude > 1e-4 then
+			flatLook = flatLook.Unit
+		end
+		if flatRight.Magnitude > 1e-4 then
+			flatRight = flatRight.Unit
+		end
+		local relForward = moveDir:Dot(flatLook)
+		local relRight = moveDir:Dot(flatRight)
+		local horizDir = (look * relForward) + (flatRight * relRight)
+		if horizDir.Magnitude > 1e-4 then
+			horizDir = horizDir.Unit * math.min(moveDir.Magnitude, 1)
+			return horizDir * state.flySpeed + Vector3.new(0, verticalInput * state.flySpeed * VERTICAL_SPEED_FACTOR, 0)
+		end
+	end
+
+	local wishDir = Vector3.zero
+	if forwardInput ~= 0 then
+		wishDir += look * forwardInput
+	end
+	if rightInput ~= 0 then
+		local flatRight = Vector3.new(right.X, 0, right.Z)
+		if flatRight.Magnitude > 1e-4 then
+			wishDir += flatRight.Unit * rightInput
+		end
+	end
+
+	if wishDir.Magnitude > 1e-4 then
+		wishDir = wishDir.Unit
+	end
+
+	local velocity = wishDir * state.flySpeed
+	if verticalInput ~= 0 then
+		velocity += Vector3.new(0, verticalInput * state.flySpeed * VERTICAL_SPEED_FACTOR, 0)
+	end
+
+	return velocity
+end
+
+-- Helper kiểm tra loại input hợp lệ
+local function isPointerInput(input: InputObject): boolean
+	local t = input.UserInputType
+	return t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1
+end
+
+local function isPointerMove(input: InputObject): boolean
+	local t = input.UserInputType
+	return t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseMovement
+end
+
+-- Smart Button Factory: tách biệt Click/Hold/Ripple khỏi Drag, chống double-tap, hỗ trợ Enabled/Disabled
+type SmartButtonController = {
+	button: TextButton,
+	setEnabled: (enabled: boolean) -> (),
+	setText: (text: string) -> (),
+	setColor: (color: Color3) -> (),
+}
+
+local function createSmartButton(
+	parent: GuiObject,
+	text: string,
+	bgColor: Color3,
+	onClick: () -> (),
+	options: {
+		size: UDim2?,
+		position: UDim2?,
+		textSize: number?,
+		cornerRadius: number?,
+		zIndex: number?,
+		onHoldChange: ((holding: boolean) -> ())?,
+	}?
+): SmartButtonController
+	local opts = options or {}
+	local btn = Instance.new("TextButton")
+	btn.Size = opts.size or UDim2.new(1, 0, 0, 48)
+	btn.Position = opts.position or UDim2.new()
+	btn.BackgroundColor3 = bgColor
+	btn.AutoButtonColor = false
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = opts.textSize or 13
+	btn.TextColor3 = Color3.fromRGB(248, 250, 255)
+	btn.Text = text
+	btn.ClipsDescendants = true
+	btn.Active = true
+	btn.ZIndex = opts.zIndex or 120
+	btn.Parent = parent
+
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, opts.cornerRadius or 11)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(139, 92, 246)
+	stroke.Thickness = 1
+	stroke.Transparency = 0.65
+	stroke.Parent = btn
+
+	local scale = Instance.new("UIScale")
+	scale.Scale = 1
+	scale.Parent = btn
+
+	local enabled = true
+	local lockedInput: InputObject? = nil
+	local lastTriggerTime = 0
+	local baseColor = bgColor
+
+	local function spawnRipple(posX: number, posY: number)
+		local absPos = btn.AbsolutePosition
+		local relX = posX - absPos.X
+		local relY = posY - absPos.Y
+		local ripple = Instance.new("Frame")
+		ripple.AnchorPoint = Vector2.new(0.5, 0.5)
+		ripple.Position = UDim2.fromOffset(relX, relY)
+		ripple.Size = UDim2.fromOffset(10, 10)
+		ripple.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		ripple.BackgroundTransparency = 0.65
+		ripple.BorderSizePixel = 0
+		ripple.ZIndex = btn.ZIndex + 1
+		ripple.Parent = btn
+		Instance.new("UICorner", ripple).CornerRadius = UDim.new(1, 0)
+
+		local tw = TweenService:Create(ripple, TweenInfo.new(0.32, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Size = UDim2.fromOffset(math.max(btn.AbsoluteSize.X, btn.AbsoluteSize.Y) * 1.4, math.max(btn.AbsoluteSize.X, btn.AbsoluteSize.Y) * 1.4),
+			BackgroundTransparency = 1,
+		})
+		tw:Play()
+		tw.Completed:Connect(function()
+			ripple:Destroy()
+		end)
+	end
+
+	btn.InputBegan:Connect(function(input)
+		if not enabled or not isPointerInput(input) then
+			return
+		end
+		if lockedInput ~= nil then
+			return
+		end
+		lockedInput = input
+
+		TweenService:Create(scale, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 0.96 }):Play()
+		spawnRipple(input.Position.X, input.Position.Y)
+		if opts.onHoldChange then
+			opts.onHoldChange(true)
+		end
+	end)
+
+	btn.InputEnded:Connect(function(input)
+		if input ~= lockedInput then
+			return
+		end
+		local wasInside = true
+		local p = input.Position
+		local ap = btn.AbsolutePosition
+		local as = btn.AbsoluteSize
+		if p.X < ap.X or p.X > ap.X + as.X or p.Y < ap.Y or p.Y > ap.Y + as.Y then
+			wasInside = false
+		end
+
+		lockedInput = nil
+		TweenService:Create(scale, TweenInfo.new(0.14, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+		if opts.onHoldChange then
+			opts.onHoldChange(false)
+		end
+
+		if enabled and wasInside then
+			local now = os.clock()
+			if now - lastTriggerTime >= DOUBLE_CLICK_GUARD_SEC then
+				lastTriggerTime = now
+				task.spawn(onClick)
+			end
+		end
+	end)
+
+	local function setEnabled(val: boolean)
+		enabled = val
+		btn.Active = val
+		if not val then
+			lockedInput = nil
+			scale.Scale = 1
+			btn.BackgroundColor3 = Color3.fromRGB(36, 39, 54)
+			btn.TextColor3 = Color3.fromRGB(130, 138, 162)
+			stroke.Transparency = 0.88
+			if opts.onHoldChange then
+				opts.onHoldChange(false)
+			end
+		else
+			btn.BackgroundColor3 = baseColor
+			btn.TextColor3 = Color3.fromRGB(248, 250, 255)
+			stroke.Transparency = 0.65
+		end
+	end
+
+	local function setText(txt: string)
+		btn.Text = txt
+	end
+
+	local function setColor(col: Color3)
+		baseColor = col
+		if enabled then
+			TweenService:Create(btn, TweenInfo.new(0.16), { BackgroundColor3 = col }):Play()
+		end
+	end
+
+	return {
+		button = btn,
+		setEnabled = setEnabled,
+		setText = setText,
+		setColor = setColor,
+	}
+end
+
+-- Khởi tạo GUI V3.0 ULTRA PREMIUM (Mobile-First Horizontal Hub)
+local function buildGUI()
+	local playerGui = player:WaitForChild("PlayerGui")
+	local existing = playerGui:FindFirstChild(GUI_NAME)
+	if existing then
+		existing:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = GUI_NAME
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 999999
+	gui.Parent = playerGui
+
+	-- =========================================================
+	-- 1. LOGO L — SIGNATURE FUTURISTIC / CYBERPUNK FLOATING ICON
+	-- =========================================================
+	local logoHolder = Instance.new("Frame")
+	logoHolder.Name = "LogoL_Holder"
+	logoHolder.Size = UDim2.fromOffset(74, 74)
+	logoHolder.Position = UDim2.new(0.03, 0, 0.16, 0)
+	logoHolder.BackgroundTransparency = 1
+	logoHolder.Active = true
+	logoHolder.ZIndex = 600
+	logoHolder.Parent = gui
+
+	-- Vòng năng lượng xoay nhẹ (1 RenderStepped/Heartbeat? Dùng UIGradient Rotation nhẹ bằng task loop tối ưu)
+	local energyRing = Instance.new("Frame")
+	energyRing.Name = "EnergyRing"
+	energyRing.AnchorPoint = Vector2.new(0.5, 0.5)
+	energyRing.Position = UDim2.fromScale(0.5, 0.5)
+	energyRing.Size = UDim2.fromOffset(68, 68)
+	energyRing.BackgroundTransparency = 1
+	energyRing.ZIndex = 601
+	energyRing.Parent = logoHolder
+	Instance.new("UICorner", energyRing).CornerRadius = UDim.new(1, 0)
+
+	local ringStroke = Instance.new("UIStroke")
+	ringStroke.Thickness = 2.6
+	ringStroke.Transparency = 0.12
+	ringStroke.Parent = energyRing
+
+	local ringGrad = Instance.new("UIGradient")
+	ringGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(168, 85, 247)),
+		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(34, 211, 238)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(59, 130, 246)),
+	})
+	ringGrad.Parent = ringStroke
+
+	-- Pulse ring khi chờ
+	local pulseRing = Instance.new("Frame")
+	pulseRing.AnchorPoint = Vector2.new(0.5, 0.5)
+	pulseRing.Position = UDim2.fromScale(0.5, 0.5)
+	pulseRing.Size = UDim2.fromOffset(60, 60)
+	pulseRing.BackgroundTransparency = 1
+	pulseRing.ZIndex = 600
+	pulseRing.Parent = logoHolder
+	Instance.new("UICorner", pulseRing).CornerRadius = UDim.new(1, 0)
+	local pulseStroke = Instance.new("UIStroke")
+	pulseStroke.Color = Color3.fromRGB(34, 211, 238)
+	pulseStroke.Thickness = 2
+	pulseStroke.Transparency = 0.4
+	pulseStroke.Parent = pulseRing
+
+	-- Nền nút L
+	local logoBtn = Instance.new("TextButton")
+	logoBtn.Name = "LogoL_Button"
+	logoBtn.AnchorPoint = Vector2.new(0.5, 0.5)
+	logoBtn.Position = UDim2.fromScale(0.5, 0.5)
+	logoBtn.Size = UDim2.fromOffset(58, 58)
+	logoBtn.BackgroundColor3 = Color3.fromRGB(9, 10, 18)
+	logoBtn.AutoButtonColor = false
+	logoBtn.Text = ""
+	logoBtn.ClipsDescendants = true
+	logoBtn.Active = true
+	logoBtn.ZIndex = 603
+	logoBtn.Parent = logoHolder
+	Instance.new("UICorner", logoBtn).CornerRadius = UDim.new(1, 0)
+
+	local logoStroke = Instance.new("UIStroke")
+	logoStroke.Color = Color3.fromRGB(168, 85, 247)
+	logoStroke.Thickness = 1.6
+	logoStroke.Transparency = 0.25
+	logoStroke.Parent = logoBtn
+
+	-- Chữ L thiết kế 3D giả lập (shadow layer + neon gradient layer)
+	local glyphShadow = Instance.new("TextLabel")
+	glyphShadow.AnchorPoint = Vector2.new(0.5, 0.5)
+	glyphShadow.Position = UDim2.new(0.5, 2.5, 0.5, 3)
+	glyphShadow.Size = UDim2.fromScale(1, 1)
+	glyphShadow.BackgroundTransparency = 1
+	glyphShadow.Font = Enum.Font.Arcade
+	glyphShadow.TextSize = 32
+	glyphShadow.TextColor3 = Color3.fromRGB(126, 34, 206)
+	glyphShadow.TextTransparency = 0.35
+	glyphShadow.Text = "L"
+	glyphShadow.ZIndex = 604
+	glyphShadow.Parent = logoBtn
+
+	local glyphMain = Instance.new("TextLabel")
+	glyphMain.AnchorPoint = Vector2.new(0.5, 0.5)
+	glyphMain.Position = UDim2.fromScale(0.5, 0.5)
+	glyphMain.Size = UDim2.fromScale(1, 1)
+	glyphMain.BackgroundTransparency = 1
+	glyphMain.Font = Enum.Font.Arcade
+	glyphMain.TextSize = 32
+	glyphMain.TextColor3 = Color3.fromRGB(255, 255, 255)
+	glyphMain.Text = "L"
+	glyphMain.ZIndex = 605
+	glyphMain.Parent = logoBtn
+
+	local glyphGrad = Instance.new("UIGradient")
+	glyphGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(34, 211, 238)),
+		ColorSequenceKeypoint.new(0.55, Color3.fromRGB(168, 85, 247)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(59, 130, 246)),
+	})
+	glyphGrad.Rotation = 90
+	glyphGrad.Parent = glyphMain
+
+	-- Vòng sáng lan tỏa khi nhấn Logo L
+	local function triggerLogoBurst()
+		local burst = Instance.new("Frame")
+		burst.AnchorPoint = Vector2.new(0.5, 0.5)
+		burst.Position = UDim2.fromScale(0.5, 0.5)
+		burst.Size = UDim2.fromOffset(56, 56)
+		burst.BackgroundTransparency = 1
+		burst.ZIndex = 606
+		burst.Parent = logoHolder
+		Instance.new("UICorner", burst).CornerRadius = UDim.new(1, 0)
+		local bStroke = Instance.new("UIStroke")
+		bStroke.Color = Color3.fromRGB(34, 211, 238)
+		bStroke.Thickness = 3.5
+		bStroke.Transparency = 0
+		bStroke.Parent = burst
+
+		local tw1 = TweenService:Create(burst, TweenInfo.new(0.36, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Size = UDim2.fromOffset(108, 108),
+		})
+		local tw2 = TweenService:Create(bStroke, TweenInfo.new(0.36, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Transparency = 1,
+		})
+		tw1:Play()
+		tw2:Play()
+		tw1.Completed:Connect(function()
+			burst:Destroy()
+		end)
+	end
+
+	-- Animation vòng năng lượng & pulse nhẹ (không giảm FPS)
+	task.spawn(function()
+		while gui.Parent do
+			ringGrad.Rotation = (ringGrad.Rotation + 8) % 360
+			pulseRing.Size = UDim2.fromOffset(58, 58)
+			pulseStroke.Transparency = 0.35
+			local p1 = TweenService:Create(pulseRing, TweenInfo.new(1.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Size = UDim2.fromOffset(82, 82),
+			})
+			local p2 = TweenService:Create(pulseStroke, TweenInfo.new(1.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Transparency = 1,
+			})
+			p1:Play()
+			p2:Play()
+			task.wait(0.35)
+		end
+	end)
+
+	-- =========================================================
+	-- 2. MENU NGANG — HORIZONTAL HUB (MOBILE-FIRST)
+	-- =========================================================
+	local hubFrame = Instance.new("Frame")
+	hubFrame.Name = "HorizontalHubFrame"
+	hubFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+	hubFrame.Size = UDim2.fromOffset(640, 290)
+	hubFrame.Position = UDim2.new(0.54, 0, 0.52, 0)
+	hubFrame.BackgroundColor3 = Color3.fromRGB(9, 10, 17)
+	hubFrame.BorderSizePixel = 0
+	hubFrame.ClipsDescendants = true
+	hubFrame.Active = true
+	hubFrame.ZIndex = 100
+	hubFrame.Parent = gui
+
+	local hubScale = Instance.new("UIScale")
+	hubScale.Scale = 1
+	hubScale.Parent = hubFrame
+
+	local function clampFrameToViewport(frame: GuiObject, scale: number)
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		local w = frame.AbsoluteSize.X * scale
+		local h = frame.AbsoluteSize.Y * scale
+		local pad = 10
+		local pos = frame.Position
+		local centerX = pos.X.Scale * vp.X + pos.X.Offset
+		local centerY = pos.Y.Scale * vp.Y + pos.Y.Offset
+		if frame.AnchorPoint == Vector2.zero then
+			centerX += w * 0.5
+			centerY += h * 0.5
+		end
+		centerX = math.clamp(centerX, pad + w * 0.5, math.max(pad + w * 0.5, vp.X - pad - w * 0.5))
+		centerY = math.clamp(centerY, pad + h * 0.5, math.max(pad + h * 0.5, vp.Y - pad - h * 0.5))
+		frame.Position = UDim2.fromOffset(centerX, centerY)
+		frame.AnchorPoint = Vector2.new(0.5, 0.5)
+	end
+
+	local function updateResponsiveLayout()
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		local isPortrait = vp.Y > vp.X
+		if isPortrait then
+			hubFrame.Size = UDim2.fromOffset(math.min(vp.X - 24, 540), 330)
+			hubScale.Scale = 1
+		else
+			local fitW = (vp.X * 0.86) / 640
+			local fitH = (vp.Y * 0.78) / 290
+			hubScale.Scale = math.clamp(math.min(fitW, fitH, 1.05), 0.68, 1.05)
+			hubFrame.Size = UDim2.fromOffset(640, 290)
+		end
+		hubScale:SetAttribute("BaseScale", hubScale.Scale)
+		clampFrameToViewport(hubFrame, hubScale.Scale)
+	end
+
+	updateResponsiveLayout()
+	if state.cameraConn then
+		state.cameraConn:Disconnect()
+	end
+	state.cameraConn = workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(updateResponsiveLayout)
+	if state.viewportConn then
+		state.viewportConn:Disconnect()
+	end
+	if workspace.CurrentCamera then
+		state.viewportConn = workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateResponsiveLayout)
+	end
+
+	Instance.new("UICorner", hubFrame).CornerRadius = UDim.new(0, 16)
+	local hubStroke = Instance.new("UIStroke")
+	hubStroke.Thickness = 2
+	hubStroke.Transparency = 0.1
+	hubStroke.Parent = hubFrame
+	local hubGrad = Instance.new("UIGradient")
+	hubGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(168, 85, 247)),
+		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(59, 130, 246)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(34, 211, 238)),
+	})
+	hubGrad.Parent = hubStroke
+
+	-- Top Bar (Drag Handle + Brand + Status + Minimize)
+	local topBar = Instance.new("Frame")
+	topBar.Name = "TopBar"
+	topBar.Size = UDim2.new(1, 0, 0, 44)
+	topBar.BackgroundColor3 = Color3.fromRGB(15, 17, 29)
+	topBar.BorderSizePixel = 0
+	topBar.Active = true
+	topBar.ZIndex = 110
+	topBar.Parent = hubFrame
+
+	local brandLbl = Instance.new("TextLabel")
+	brandLbl.Size = UDim2.new(1, -170, 1, 0)
+	brandLbl.Position = UDim2.fromOffset(14, 0)
+	brandLbl.BackgroundTransparency = 1
+	brandLbl.Font = Enum.Font.GothamBlack
+	brandLbl.TextSize = 13
+	brandLbl.TextXAlignment = Enum.TextXAlignment.Left
+	brandLbl.TextColor3 = Color3.fromRGB(248, 250, 255)
+	brandLbl.Text = "LOC DZ HUB  •  V3.0 ULTRA PREMIUM"
+	brandLbl.ZIndex = 112
+	brandLbl.Parent = topBar
+
+	local statusBadge = Instance.new("TextLabel")
+	statusBadge.Size = UDim2.fromOffset(82, 26)
+	statusBadge.Position = UDim2.new(1, -132, 0.5, -13)
+	statusBadge.BackgroundColor3 = Color3.fromRGB(28, 32, 50)
+	statusBadge.Font = Enum.Font.GothamBold
+	statusBadge.TextSize = 11
+	statusBadge.TextColor3 = Color3.fromRGB(186, 200, 235)
+	statusBadge.Text = "IDLE"
+	statusBadge.ZIndex = 112
+	statusBadge.Parent = topBar
+	Instance.new("UICorner", statusBadge).CornerRadius = UDim.new(0, 7)
+
+	local minimizeBtn = Instance.new("TextButton")
+	minimizeBtn.Size = UDim2.fromOffset(40, 32)
+	minimizeBtn.Position = UDim2.new(1, -46, 0.5, -16)
+	minimizeBtn.BackgroundColor3 = Color3.fromRGB(45, 24, 68)
+	minimizeBtn.Font = Enum.Font.GothamBlack
+	minimizeBtn.TextSize = 14
+	minimizeBtn.TextColor3 = Color3.fromRGB(232, 180, 255)
+	minimizeBtn.Text = "—"
+	minimizeBtn.ZIndex = 112
+	minimizeBtn.Parent = topBar
+	Instance.new("UICorner", minimizeBtn).CornerRadius = UDim.new(0, 8)
+
+	-- Thanh Tab Ngang (có cuộn ngang khi thiếu không gian)
+	local tabScroll = Instance.new("ScrollingFrame")
+	tabScroll.Name = "HorizontalTabBar"
+	tabScroll.Size = UDim2.new(1, -16, 0, 48)
+	tabScroll.Position = UDim2.fromOffset(8, 48)
+	tabScroll.BackgroundColor3 = Color3.fromRGB(13, 15, 26)
+	tabScroll.ScrollBarThickness = 2
+	tabScroll.ScrollingDirection = Enum.ScrollingDirection.X
+	tabScroll.AutomaticCanvasSize = Enum.AutomaticSize.X
+	tabScroll.CanvasSize = UDim2.fromOffset(0, 0)
+	tabScroll.ZIndex = 108
+	tabScroll.Parent = hubFrame
+	Instance.new("UICorner", tabScroll).CornerRadius = UDim.new(0, 11)
+
+	local tabLayout = Instance.new("UIListLayout")
+	tabLayout.FillDirection = Enum.FillDirection.Horizontal
+	tabLayout.Padding = UDim.new(0, 6)
+	tabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+	tabLayout.Parent = tabScroll
+
+	local tabPad = Instance.new("UIPadding")
+	tabPad.PaddingLeft = UDim.new(0, 6)
+	tabPad.PaddingRight = UDim.new(0, 6)
+	tabPad.Parent = tabScroll
+
+	-- Vùng nội dung ngang (4 tab trượt mượt)
+	local contentClip = Instance.new("Frame")
+	contentClip.Size = UDim2.new(1, -16, 1, -108)
+	contentClip.Position = UDim2.fromOffset(8, 102)
+	contentClip.BackgroundTransparency = 1
+	contentClip.ClipsDescendants = true
+	contentClip.ZIndex = 105
+	contentClip.Parent = hubFrame
+
+	local pagesSlider = Instance.new("Frame")
+	pagesSlider.Size = UDim2.fromScale(4, 1)
+	pagesSlider.Position = UDim2.fromScale(0, 0)
+	pagesSlider.BackgroundTransparency = 1
+	pagesSlider.ZIndex = 106
+	pagesSlider.Parent = contentClip
+
+	local function makePage(index: number): ScrollingFrame
+		local page = Instance.new("ScrollingFrame")
+		page.Size = UDim2.new(0.25, -8, 1, 0)
+		page.Position = UDim2.new(index * 0.25, 4, 0, 0)
+		page.BackgroundColor3 = Color3.fromRGB(14, 16, 28)
+		page.ScrollBarThickness = 4
+		page.ScrollBarImageColor3 = Color3.fromRGB(139, 92, 246)
+		page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		page.CanvasSize = UDim2.fromOffset(0, 0)
+		page.ZIndex = 107
+		page.Parent = pagesSlider
+		Instance.new("UICorner", page).CornerRadius = UDim.new(0, 12)
+		local pad = Instance.new("UIPadding")
+		pad.PaddingTop = UDim.new(0, 8)
+		pad.PaddingBottom = UDim.new(0, 10)
+		pad.PaddingLeft = UDim.new(0, 10)
+		pad.PaddingRight = UDim.new(0, 10)
+		pad.Parent = page
+		return page
+	end
+
+	local pageHome = makePage(0)
+	local pageFly = makePage(1)
+	local pageTeleport = makePage(2)
+	local pageSettings = makePage(3)
+
+	local tabButtons: { [string]: TextButton } = {}
+	local tabOrder = {
+		{ id = "HOME", label = "🏠 HOME", idx = 0 },
+		{ id = "FLY", label = "✈️ FLY", idx = 1 },
+		{ id = "TELEPORT", label = "📍 TELEPORT", idx = 2 },
+		{ id = "SETTINGS", label = "⚙️ SETTINGS", idx = 3 },
+	}
+
+	local function switchTab(tabId: string)
+		state.activeTab = tabId
+		local targetIdx = 0
+		for _, item in ipairs(tabOrder) do
+			if item.id == tabId then
+				targetIdx = item.idx
+			end
+			local b = tabButtons[item.id]
+			if b then
+				local active = (item.id == tabId)
+				TweenService:Create(b, TweenInfo.new(0.16), {
+					BackgroundColor3 = active and Color3.fromRGB(109, 40, 217) or Color3.fromRGB(26, 30, 48),
+					TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(185, 198, 228),
+				}):Play()
+			end
+		end
+		TweenService:Create(pagesSlider, TweenInfo.new(0.24, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+			Position = UDim2.fromScale(-targetIdx, 0),
+		}):Play()
+	end
+
+	for _, item in ipairs(tabOrder) do
+		local tb = Instance.new("TextButton")
+		tb.Size = UDim2.fromOffset(122, 38)
+		tb.BackgroundColor3 = Color3.fromRGB(26, 30, 48)
+		tb.AutoButtonColor = false
+		tb.Font = Enum.Font.GothamBold
+		tb.TextSize = 12
+		tb.TextColor3 = Color3.fromRGB(185, 198, 228)
+		tb.Text = item.label
+		tb.ZIndex = 109
+		tb.Parent = tabScroll
+		Instance.new("UICorner", tb).CornerRadius = UDim.new(0, 9)
+		tabButtons[item.id] = tb
+		tb.MouseButton1Click:Connect(function()
+			switchTab(item.id)
+		end)
+	end
+
+	-- =========================================================
+	-- TAB 1: HOME
+	-- =========================================================
+	local homeSummary = Instance.new("TextLabel")
+	homeSummary.Size = UDim2.new(1, 0, 0, 68)
+	homeSummary.BackgroundColor3 = Color3.fromRGB(21, 24, 40)
+	homeSummary.Font = Enum.Font.GothamMedium
+	homeSummary.TextSize = 12
+	homeSummary.TextWrapped = true
+	homeSummary.TextXAlignment = Enum.TextXAlignment.Left
+	homeSummary.TextColor3 = Color3.fromRGB(220, 232, 255)
+	homeSummary.Text = "  LOC DZ HUB V3.0 ULTRA PREMIUM\n  • Multi-touch Smart Touch System\n  • Camera LookVector Fly (1 - 1000)\n  • Multi-Save Teleport Positions"
+	homeSummary.ZIndex = 108
+	homeSummary.Parent = pageHome
+	Instance.new("UICorner", homeSummary).CornerRadius = UDim.new(0, 10)
+
+	local homeQuickFly = createSmartButton(pageHome, "TOGGLE FLY", Color3.fromRGB(14, 165, 233), function()
+		-- Gắn sau khi setFlying định nghĩa
+	end, { size = UDim2.new(0.49, 0, 0, 48), position = UDim2.fromOffset(0, 78) })
+
+	local homeQuickSave = createSmartButton(pageHome, "+ SAVE POS", Color3.fromRGB(124, 58, 237), function()
+		-- Gắn sau
+	end, { size = UDim2.new(0.49, 0, 0, 48), position = UDim2.new(0.51, 0, 0, 78) })
+
+	-- =========================================================
+	-- TAB 2: FLY (Slider + Input 1..1000 + Confirm + Toggle)
+	-- =========================================================
+	local speedHeader = Instance.new("TextLabel")
+	speedHeader.Size = UDim2.new(1, 0, 0, 22)
+	speedHeader.BackgroundTransparency = 1
+	speedHeader.Font = Enum.Font.GothamBold
+	speedHeader.TextSize = 12
+	speedHeader.TextXAlignment = Enum.TextXAlignment.Left
+	speedHeader.TextColor3 = Color3.fromRGB(56, 189, 248)
+	speedHeader.Text = string.format("FLY SPEED: %d / 1000", state.flySpeed)
+	speedHeader.ZIndex = 108
+	speedHeader.Parent = pageFly
+
+	local sliderHit = Instance.new("Frame")
+	sliderHit.Size = UDim2.new(1, 0, 0, 44)
+	sliderHit.Position = UDim2.fromOffset(0, 24)
+	sliderHit.BackgroundTransparency = 1
+	sliderHit.Active = true
+	sliderHit.ZIndex = 108
+	sliderHit.Parent = pageFly
+
+	local sliderTrack = Instance.new("Frame")
+	sliderTrack.AnchorPoint = Vector2.new(0, 0.5)
+	sliderTrack.Position = UDim2.new(0, 0, 0.5, 0)
+	sliderTrack.Size = UDim2.new(1, 0, 0, 14)
+	sliderTrack.BackgroundColor3 = Color3.fromRGB(27, 31, 52)
+	sliderTrack.ZIndex = 109
+	sliderTrack.Parent = sliderHit
+	Instance.new("UICorner", sliderTrack).CornerRadius = UDim.new(1, 0)
+
+	local initAlpha = (state.flySpeed - MIN_FLY_SPEED) / (MAX_FLY_SPEED - MIN_FLY_SPEED)
+	local sliderFill = Instance.new("Frame")
+	sliderFill.Size = UDim2.new(initAlpha, 0, 1, 0)
+	sliderFill.BackgroundColor3 = Color3.fromRGB(56, 189, 248)
+	sliderFill.BorderSizePixel = 0
+	sliderFill.ZIndex = 110
+	sliderFill.Parent = sliderTrack
+	Instance.new("UICorner", sliderFill).CornerRadius = UDim.new(1, 0)
+
+	local sliderKnob = Instance.new("Frame")
+	sliderKnob.AnchorPoint = Vector2.new(0.5, 0.5)
+	sliderKnob.Position = UDim2.new(initAlpha, 0, 0.5, 0)
+	sliderKnob.Size = UDim2.fromOffset(26, 26)
+	sliderKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	sliderKnob.ZIndex = 111
+	sliderKnob.Parent = sliderHit
+	Instance.new("UICorner", sliderKnob).CornerRadius = UDim.new(1, 0)
+
+	local speedBox = Instance.new("TextBox")
+	speedBox.Size = UDim2.new(0.54, -4, 0, 46)
+	speedBox.Position = UDim2.fromOffset(0, 76)
+	speedBox.BackgroundColor3 = Color3.fromRGB(24, 28, 46)
+	speedBox.Font = Enum.Font.GothamBold
+	speedBox.TextSize = 14
+	speedBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+	speedBox.PlaceholderText = "1 - 1000"
+	speedBox.Text = tostring(state.flySpeed)
+	speedBox.ClearTextOnFocus = false
+	speedBox.ZIndex = 109
+	speedBox.Parent = pageFly
+	Instance.new("UICorner", speedBox).CornerRadius = UDim.new(0, 10)
+
+	local function applyFlySpeed(newSpeed: number, syncInput: boolean?)
+		local clamped = math.clamp(math.floor(newSpeed + 0.5), MIN_FLY_SPEED, MAX_FLY_SPEED)
+		state.flySpeed = clamped
+		local alpha = (clamped - MIN_FLY_SPEED) / (MAX_FLY_SPEED - MIN_FLY_SPEED)
+		sliderFill.Size = UDim2.new(alpha, 0, 1, 0)
+		sliderKnob.Position = UDim2.new(alpha, 0, 0.5, 0)
+		speedHeader.Text = string.format("FLY SPEED: %d / 1000", clamped)
+		if syncInput then
+			speedBox.Text = tostring(clamped)
+		end
+	end
+
+	local function updateSliderFromX(screenX: number)
+		local absX = sliderTrack.AbsolutePosition.X
+		local absW = sliderTrack.AbsoluteSize.X
+		if absW <= 0 then
+			return
+		end
+		local alpha = math.clamp((screenX - absX) / absW, 0, 1)
+		applyFlySpeed(MIN_FLY_SPEED + alpha * (MAX_FLY_SPEED - MIN_FLY_SPEED), true)
+	end
+
+	sliderHit.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			if state.sliderTouch == nil then
+				state.sliderTouch = input
+				updateSliderFromX(input.Position.X)
+			end
+		end
+	end)
+
+	local function confirmSpeed()
+		local n = tonumber(speedBox.Text)
+		if n then
+			applyFlySpeed(n, true)
+		else
+			speedBox.Text = tostring(state.flySpeed)
+		end
+	end
+
+	local confirmSpeedBtn = createSmartButton(pageFly, "CONFIRM", Color3.fromRGB(37, 99, 235), confirmSpeed, {
+		size = UDim2.new(0.44, 0, 0, 46),
+		position = UDim2.new(0.56, 0, 0, 76),
+	})
+
+	speedBox.FocusLost:Connect(confirmSpeed)
+
+	local flyToggleSmart = createSmartButton(pageFly, "FLY: OFF", Color3.fromRGB(30, 35, 56), function()
+		-- Gắn sau
+	end, { size = UDim2.new(1, 0, 0, 48), position = UDim2.fromOffset(0, 130) })
+
+	-- =========================================================
+	-- TAB 3: TELEPORT & MULTI-SAVE POSITIONS
+	-- =========================================================
+	local function makeCoordBox(placeholder: string, xScale: number, wScale: number): TextBox
+		local b = Instance.new("TextBox")
+		b.Size = UDim2.new(wScale, -4, 0, 44)
+		b.Position = UDim2.new(xScale, xScale > 0 and 2 or 0, 0, 0)
+		b.BackgroundColor3 = Color3.fromRGB(24, 28, 46)
+		b.Font = Enum.Font.GothamMedium
+		b.TextSize = 13
+		b.TextColor3 = Color3.fromRGB(255, 255, 255)
+		b.PlaceholderText = placeholder
+		b.Text = ""
+		b.ClearTextOnFocus = false
+		b.ZIndex = 109
+		b.Parent = pageTeleport
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 9)
+		return b
+	end
+
+	local boxX = makeCoordBox("X", 0, 1 / 3)
+	local boxY = makeCoordBox("Y", 1 / 3, 1 / 3)
+	local boxZ = makeCoordBox("Z", 2 / 3, 1 / 3)
+
+	local nameInput = Instance.new("TextBox")
+	nameInput.Size = UDim2.new(1, 0, 0, 42)
+	nameInput.Position = UDim2.fromOffset(0, 52)
+	nameInput.BackgroundColor3 = Color3.fromRGB(24, 28, 46)
+	nameInput.Font = Enum.Font.GothamMedium
+	nameInput.TextSize = 12
+	nameInput.TextColor3 = Color3.fromRGB(255, 255, 255)
+	nameInput.PlaceholderText = "Tên vị trí (vd: Safe Zone, Boss)..."
+	nameInput.Text = ""
+	nameInput.ClearTextOnFocus = false
+	nameInput.ZIndex = 109
+	nameInput.Parent = pageTeleport
+	Instance.new("UICorner", nameInput).CornerRadius = UDim.new(0, 9)
+
+	local tpNowBtn = createSmartButton(pageTeleport, "TELEPORT", Color3.fromRGB(124, 58, 237), function()
+		local x = tonumber(boxX.Text)
+		local y = tonumber(boxY.Text)
+		local z = tonumber(boxZ.Text)
+		if x and y and z then
+			teleportToPosition(Vector3.new(x, y, z))
+		end
+	end, { size = UDim2.new(0.35, -3, 0, 46), position = UDim2.fromOffset(0, 102) })
+
+	local savePosBtn = createSmartButton(pageTeleport, "SAVE POS", Color3.fromRGB(14, 165, 233), function()
+		-- Gắn sau
+	end, { size = UDim2.new(0.36, -3, 0, 46), position = UDim2.new(0.35, 2, 0, 102) })
+
+	local clearAllBtn = createSmartButton(pageTeleport, "CLEAR ALL", Color3.fromRGB(185, 28, 28), function()
+		-- Gắn sau
+	end, { size = UDim2.new(0.29, 0, 0, 46), position = UDim2.new(0.71, 2, 0, 102) })
+
+	local savedContainer = Instance.new("Frame")
+	savedContainer.Size = UDim2.new(1, 0, 0, 10)
+	savedContainer.Position = UDim2.fromOffset(0, 158)
+	savedContainer.BackgroundTransparency = 1
+	savedContainer.AutomaticSize = Enum.AutomaticSize.Y
+	savedContainer.ZIndex = 108
+	savedContainer.Parent = pageTeleport
+
+	local savedLayout = Instance.new("UIListLayout")
+	savedLayout.Padding = UDim.new(0, 6)
+	savedLayout.Parent = savedContainer
+
+	-- =========================================================
+	-- TAB 4: SETTINGS
+	-- =========================================================
+	local resetPosBtn = createSmartButton(pageSettings, "RESET LOGO L POSITION", Color3.fromRGB(55, 65, 81), function()
+		logoHolder.Position = UDim2.new(0.03, 0, 0.16, 0)
+	end, { size = UDim2.new(1, 0, 0, 48), position = UDim2.fromOffset(0, 0) })
+
+	local resetHubBtn = createSmartButton(pageSettings, "RESET HUB POSITION", Color3.fromRGB(79, 70, 229), function()
+		updateResponsiveLayout()
+		hubFrame.Position = UDim2.new(0.54, 0, 0.52, 0)
+		clampFrameToViewport(hubFrame, hubScale.Scale)
+	end, { size = UDim2.new(1, 0, 0, 48), position = UDim2.fromOffset(0, 58) })
+
+	-- Rebuild Saved List
+	local function rebuildSavedList()
+		for _, child in ipairs(savedContainer:GetChildren()) do
+			if child:IsA("Frame") then
+				child:Destroy()
+			end
+		end
+		for _, entry in ipairs(state.savedEntries) do
+			local row = Instance.new("Frame")
+			row.Size = UDim2.new(1, 0, 0, 54)
+			row.BackgroundColor3 = Color3.fromRGB(22, 25, 42)
+			row.ZIndex = 109
+			row.Parent = savedContainer
+			Instance.new("UICorner", row).CornerRadius = UDim.new(0, 10)
+
+			local lbl = Instance.new("TextLabel")
+			lbl.Size = UDim2.new(1, -138, 1, 0)
+			lbl.Position = UDim2.fromOffset(10, 0)
+			lbl.BackgroundTransparency = 1
+			lbl.Font = Enum.Font.GothamBold
+			lbl.TextSize = 12
+			lbl.TextXAlignment = Enum.TextXAlignment.Left
+			lbl.TextColor3 = Color3.fromRGB(235, 242, 255)
+			lbl.Text = string.format("%s\n%.1f, %.1f, %.1f", entry.name, entry.position.X, entry.position.Y, entry.position.Z)
+			lbl.ZIndex = 110
+			lbl.Parent = row
+
+			createSmartButton(row, "TP", Color3.fromRGB(16, 185, 129), function()
+				teleportToPosition(entry.position)
+				boxX.Text = string.format("%.1f", entry.position.X)
+				boxY.Text = string.format("%.1f", entry.position.Y)
+				boxZ.Text = string.format("%.1f", entry.position.Z)
+			end, { size = UDim2.fromOffset(60, 44), position = UDim2.new(1, -128, 0.5, -22), zIndex = 111 })
+
+			createSmartButton(row, "DEL", Color3.fromRGB(185, 28, 28), function()
+				for i, item in ipairs(state.savedEntries) do
+					if item.id == entry.id then
+						table.remove(state.savedEntries, i)
+						break
+					end
+				end
+				rebuildSavedList()
+			end, { size = UDim2.fromOffset(56, 44), position = UDim2.new(1, -62, 0.5, -22), zIndex = 111 })
+		end
+	end
+
+	local function saveCurrentPosition()
+		local root = state.rootPart
+		if not root then
+			return
+		end
+		if #state.savedEntries >= MAX_SAVED_POSITIONS then
+			table.remove(state.savedEntries, 1)
+		end
+		local pos = root.Position
+		local custom = string.gsub(nameInput.Text, "^%s*(.-)%s*$", "%1")
+		if custom == "" then
+			custom = string.format("Pos #%d", state.nextEntryId)
+		end
+		table.insert(state.savedEntries, {
+			id = state.nextEntryId,
+			name = custom,
+			position = pos,
+		})
+		state.nextEntryId += 1
+		boxX.Text = string.format("%.1f", pos.X)
+		boxY.Text = string.format("%.1f", pos.Y)
+		boxZ.Text = string.format("%.1f", pos.Z)
+		nameInput.Text = ""
+		rebuildSavedList()
+	end
+
+	-- Mở / đóng Menu (không bao giờ xóa GUI hay nút L)
+	local function setMenuOpen(open: boolean)
+		state.menuOpen = open
+		local baseScale = (hubScale:GetAttribute("BaseScale") :: number?) or 1
+		if open then
+			hubFrame.Visible = true
+			hubScale.Scale = math.max(0.05, baseScale * 0.85)
+			TweenService:Create(hubScale, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+				Scale = baseScale,
+			}):Play()
+		else
+			local tw = TweenService:Create(hubScale, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+				Scale = 0.02,
+			})
+			tw:Play()
+			tw.Completed:Connect(function()
+				if not state.menuOpen then
+					hubFrame.Visible = false
+				end
+			end)
+		end
+	end
+
+	minimizeBtn.MouseButton1Click:Connect(function()
+		setMenuOpen(false)
+	end)
+
+	-- =========================================================
+	-- 3. SMART TOUCH SYSTEM — KHÓA INPUTOBJECT ĐỘC LẬP
+	-- =========================================================
+	logoBtn.InputBegan:Connect(function(input)
+		if not isPointerInput(input) then
+			return
+		end
+		if state.logoDrag.lockedInput ~= nil then
+			return
+		end
+		state.logoDrag.active = true
+		state.logoDrag.lockedInput = input
+		state.logoDrag.startScreenPos = Vector2.new(input.Position.X, input.Position.Y)
+		state.logoDrag.startFramePos = logoHolder.Position
+		state.logoDrag.exceededThreshold = false
+		TweenService:Create(logoBtn, TweenInfo.new(0.09), { Size = UDim2.fromOffset(52, 52) }):Play()
+	end)
+
+	topBar.InputBegan:Connect(function(input)
+		if not isPointerInput(input) then
+			return
+		end
+		if state.menuDrag.lockedInput ~= nil then
+			return
+		end
+		state.menuDrag.active = true
+		state.menuDrag.lockedInput = input
+		state.menuDrag.startScreenPos = Vector2.new(input.Position.X, input.Position.Y)
+		state.menuDrag.startFramePos = hubFrame.Position
+		state.menuDrag.exceededThreshold = false
+	end)
+
+	if state.globalInputBeganConn then
+		state.globalInputBeganConn:Disconnect()
+	end
+	state.globalInputBeganConn = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+		if input.UserInputType == Enum.UserInputType.Touch then
+			state.activeTouches[input] = true
+		end
+		if gameProcessed then
+			return
+		end
+		local kc = input.KeyCode
+		if kc == Enum.KeyCode.W then
+			state.keys.W = true
+		elseif kc == Enum.KeyCode.A then
+			state.keys.A = true
+		elseif kc == Enum.KeyCode.S then
+			state.keys.S = true
+		elseif kc == Enum.KeyCode.D then
+			state.keys.D = true
+		elseif kc == Enum.KeyCode.Space then
+			state.keys.Space = true
+		elseif kc == Enum.KeyCode.LeftShift or kc == Enum.KeyCode.RightShift then
+			state.keys.Shift = true
+		end
+	end)
+
+	if state.globalInputChangedConn then
+		state.globalInputChangedConn:Disconnect()
+	end
+	state.globalInputChangedConn = UserInputService.InputChanged:Connect(function(input)
+		if not isPointerMove(input) then
+			return
+		end
+
+		-- Chỉ InputObject đã khóa mới điều khiển Logo Drag
+		if state.logoDrag.active and input == state.logoDrag.lockedInput then
+			local cur = Vector2.new(input.Position.X, input.Position.Y)
+			local delta = cur - state.logoDrag.startScreenPos
+			if delta.Magnitude >= DRAG_THRESHOLD_PX then
+				state.logoDrag.exceededThreshold = true
+			end
+			if state.logoDrag.exceededThreshold then
+				logoHolder.Position = UDim2.new(
+					state.logoDrag.startFramePos.X.Scale,
+					state.logoDrag.startFramePos.X.Offset + delta.X,
+					state.logoDrag.startFramePos.Y.Scale,
+					state.logoDrag.startFramePos.Y.Offset + delta.Y
+				)
+			end
+		end
+
+		-- Chỉ InputObject đã khóa mới điều khiển Menu Drag (ngón khác bấm button KHÔNG ảnh hưởng)
+		if state.menuDrag.active and input == state.menuDrag.lockedInput then
+			local cur = Vector2.new(input.Position.X, input.Position.Y)
+			local delta = cur - state.menuDrag.startScreenPos
+			if delta.Magnitude >= DRAG_THRESHOLD_PX then
+				state.menuDrag.exceededThreshold = true
+			end
+			if state.menuDrag.exceededThreshold then
+				hubFrame.Position = UDim2.new(
+					state.menuDrag.startFramePos.X.Scale,
+					state.menuDrag.startFramePos.X.Offset + delta.X,
+					state.menuDrag.startFramePos.Y.Scale,
+					state.menuDrag.startFramePos.Y.Offset + delta.Y
+				)
+			end
+		end
+
+		-- Chỉ InputObject của Slider mới điều khiển Slider
+		if state.sliderTouch ~= nil and input == state.sliderTouch then
+			updateSliderFromX(input.Position.X)
+		end
+	end)
+
+	if state.globalInputEndedConn then
+		state.globalInputEndedConn:Disconnect()
+	end
+	state.globalInputEndedConn = UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch then
+			state.activeTouches[input] = nil
+		end
+
+		if input == state.logoDrag.lockedInput then
+			local wasTap = state.logoDrag.active and (not state.logoDrag.exceededThreshold)
+			state.logoDrag.active = false
+			state.logoDrag.lockedInput = nil
+			state.logoDrag.exceededThreshold = false
+			TweenService:Create(logoBtn, TweenInfo.new(0.14, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Size = UDim2.fromOffset(58, 58) }):Play()
+			if wasTap then
+				triggerLogoBurst()
+				setMenuOpen(not state.menuOpen)
+			end
+		end
+
+		if input == state.menuDrag.lockedInput then
+			state.menuDrag.active = false
+			state.menuDrag.lockedInput = nil
+			state.menuDrag.exceededThreshold = false
+			clampFrameToViewport(hubFrame, hubScale.Scale)
+		end
+
+		if input == state.sliderTouch then
+			state.sliderTouch = nil
+		end
+
+		local kc = input.KeyCode
+		if kc == Enum.KeyCode.W then
+			state.keys.W = false
+		elseif kc == Enum.KeyCode.A then
+			state.keys.A = false
+		elseif kc == Enum.KeyCode.S then
+			state.keys.S = false
+		elseif kc == Enum.KeyCode.D then
+			state.keys.D = false
+		elseif kc == Enum.KeyCode.Space then
+			state.keys.Space = false
+		elseif kc == Enum.KeyCode.LeftShift or kc == Enum.KeyCode.RightShift then
+			state.keys.Shift = false
+		end
+	end)
+
+	local function refreshFlyVisuals()
+		if state.flying then
+			flyToggleSmart.setText("FLY: ON")
+			flyToggleSmart.setColor(Color3.fromRGB(16, 185, 129))
+			homeQuickFly.setText("FLY: ON")
+			homeQuickFly.setColor(Color3.fromRGB(16, 185, 129))
+			statusBadge.Text = "FLYING"
+			statusBadge.BackgroundColor3 = Color3.fromRGB(16, 185, 129)
+			statusBadge.TextColor3 = Color3.fromRGB(255, 255, 255)
+		else
+			flyToggleSmart.setText("FLY: OFF")
+			flyToggleSmart.setColor(Color3.fromRGB(30, 35, 56))
+			homeQuickFly.setText("TOGGLE FLY")
+			homeQuickFly.setColor(Color3.fromRGB(14, 165, 233))
+			statusBadge.Text = "IDLE"
+			statusBadge.BackgroundColor3 = Color3.fromRGB(28, 32, 50)
+			statusBadge.TextColor3 = Color3.fromRGB(186, 200, 235)
+		end
+	end
+
+	switchTab("HOME")
+
+	return {
+		refreshFlyVisuals = refreshFlyVisuals,
+		rebuildSavedList = rebuildSavedList,
+		saveCurrentPosition = saveCurrentPosition,
+		clearAll = function()
+			table.clear(state.savedEntries)
+			rebuildSavedList()
+		end,
+		homeQuickFly = homeQuickFly,
+		homeQuickSave = homeQuickSave,
+		flyToggleSmart = flyToggleSmart,
+		savePosBtn = savePosBtn,
+		clearAllBtn = clearAllBtn,
+	}
+end
+
+local ui = buildGUI()
+
+-- Vòng lặp Fly duy nhất (cập nhật tốc độ tức thì khi đổi Slider/Input)
+local function startFlyLoop()
+	if state.renderConn then
+		state.renderConn:Disconnect()
+		state.renderConn = nil
+	end
+
+	state.renderConn = RunService.RenderStepped:Connect(function()
+		if not state.flying then
+			return
+		end
+		local root = state.rootPart
+		local hum = state.humanoid
+		local bv = state.bodyVelocity
+		local bg = state.bodyGyro
+		local cam = workspace.CurrentCamera
+
+		if not root or not hum or not bv or not bg or not cam or not root.Parent or hum.Health <= 0 then
+			state.flying = false
+			cleanupFlyPhysics()
+			ui.refreshFlyVisuals()
+			return
+		end
+
+		hum.PlatformStand = true
+		local vel = computeFlyVelocity()
+		bv.Velocity = vel
+
+		if vel.Magnitude < 1e-3 then
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+		end
+
+		local look = cam.CFrame.LookVector
+		local flatLook = Vector3.new(look.X, 0, look.Z)
+		if flatLook.Magnitude > 1e-4 then
+			bg.CFrame = CFrame.lookAt(root.Position, root.Position + flatLook.Unit)
+		end
+	end)
+end
+
+local function setFlying(enabled: boolean)
+	if enabled == state.flying then
+		return
+	end
+
+	if enabled then
+		local root = state.rootPart
+		local hum = state.humanoid
+		if not root or not hum or hum.Health <= 0 then
+			return
+		end
+
+		cleanupFlyPhysics()
+		state.flying = true
+
+		local bv = Instance.new("BodyVelocity")
+		bv.Name = "LocDZ_V3_FlyVelocity"
+		bv.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+		bv.P = 1400
+		bv.Velocity = Vector3.zero
+		bv.Parent = root
+
+		local bg = Instance.new("BodyGyro")
+		bg.Name = "LocDZ_V3_FlyGyro"
+		bg.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
+		bg.P = 3200
+		bg.D = 220
+		bg.CFrame = root.CFrame
+		bg.Parent = root
+
+		state.bodyVelocity = bv
+		state.bodyGyro = bg
+		hum.PlatformStand = true
+
+		startFlyLoop()
+		ui.refreshFlyVisuals()
+	else
+		state.flying = false
+		cleanupFlyPhysics()
+		restoreHumanoidState()
+		if state.rootPart then
+			state.rootPart.AssemblyLinearVelocity = Vector3.zero
+			state.rootPart.AssemblyAngularVelocity = Vector3.zero
+		end
+		ui.refreshFlyVisuals()
+	end
+end
+
+-- Gắn callbacks cho Smart Buttons
+ui.homeQuickFly.button.MouseButton1Click:Connect(function()
+	setFlying(not state.flying)
+end)
+ui.flyToggleSmart.button.MouseButton1Click:Connect(function()
+	setFlying(not state.flying)
+end)
+ui.homeQuickSave.button.MouseButton1Click:Connect(ui.saveCurrentPosition)
+ui.savePosBtn.button.MouseButton1Click:Connect(ui.saveCurrentPosition)
+ui.clearAllBtn.button.MouseButton1Click:Connect(ui.clearAll)
+
+-- Gắn nhân vật & xử lý Respawn
+local function attachCharacter(char: Model)
+	local wasFlying = state.flying
+	setFlying(false)
+
+	if state.diedConn then
+		state.diedConn:Disconnect()
+		state.diedConn = nil
+	end
+
+	state.character = char
+	local hum = char:WaitForChild("Humanoid") :: Humanoid
+	local root = char:WaitForChild("HumanoidRootPart") :: BasePart
+	state.humanoid = hum
+	state.rootPart = root
+
+	state.diedConn = hum.Died:Connect(function()
+		setFlying(false)
+	end)
+
+	if wasFlying then
+		task.defer(function()
+			if state.character == char and hum.Health > 0 then
+				setFlying(true)
+			end
+		end)
+	end
+end
+
+ui.rebuildSavedList()
+
+if player.Character then
+	task.spawn(attachCharacter, player.Character)
+end
+
+if state.charAddedConn then
+	state.charAddedConn:Disconnect()
+end
+state.charAddedConn = player.CharacterAdded:Connect(function(newChar)
+	attachCharacter(newChar)
+end)
